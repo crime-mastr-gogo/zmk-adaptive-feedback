@@ -168,6 +168,8 @@ struct __attribute__((__packed__)) zaf_dt_child {
     .anim.flash.ease_in_fn  = DT_ENUM_IDX_OR(c, flash_ease_in_fn, 0), \
     .anim.flash.ease_out_ms = DT_PROP_OR(c, flash_ease_out_ms, 0),  \
     .anim.flash.ease_out_fn = DT_ENUM_IDX_OR(c, flash_ease_out_fn, 0),
+#define _ZAF_ANIM_INIT_4(c) \
+    .anim.breathe_duration_ms = DT_PROP_OR(c, rainbow_duration_ms, 3000),
 #define _ZAF_CHILD_ANIM_INIT_EXPAND(idx, c) _ZAF_ANIM_INIT_##idx(c)
 #define _ZAF_CHILD_ANIM_INIT_(idx, c) _ZAF_CHILD_ANIM_INIT_EXPAND(idx, c)
 #define _ZAF_CHILD_ANIM_INIT(c) _ZAF_CHILD_ANIM_INIT_(DT_ENUM_IDX_OR(c, animation, 0), c)
@@ -329,7 +331,7 @@ _Static_assert((0 ZAF_EASE_TABLE(_ZAF_EASE_COUNT)) == 14,
 #undef _ZAF_EASE_COUNT
 
 #define _ZAF_ANIM_COUNT(tok, str, val) +1
-_Static_assert((0 ZAF_ANIM_TABLE(_ZAF_ANIM_COUNT)) == 4,
+_Static_assert((0 ZAF_ANIM_TABLE(_ZAF_ANIM_COUNT)) == 5,
     "ZAF_ANIM_TABLE changed — update animation dispatch in adaptive_feedback.c");
 #undef _ZAF_ANIM_COUNT
 
@@ -563,6 +565,42 @@ static void zaf_render_section(const struct zaf_event_info *cfg,
         if (zaf_state.anim_step >= breathe_steps) {
             zaf_state.anim_step = 0;
             zaf_state.color_idx = (zaf_state.color_idx + 1) % cfg->color_count;
+        }
+        break;
+    }
+
+
+    case ZAF_ANIM_RAINBOW: {
+        const uint32_t duration =
+            cfg->breathe_duration_ms > 0
+            ? cfg->breathe_duration_ms : 3000U;
+
+        const uint32_t phase =
+            ((k_uptime_get_32() % duration) * 1536U)
+            / duration;
+
+        const uint8_t rising = phase & 0xffU;
+        const uint8_t falling = 255U - rising;
+
+        switch (phase >> 8) {
+        case 0:
+            out = (struct zaf_rgb){255, rising, 0};
+            break;
+        case 1:
+            out = (struct zaf_rgb){falling, 255, 0};
+            break;
+        case 2:
+            out = (struct zaf_rgb){0, 255, rising};
+            break;
+        case 3:
+            out = (struct zaf_rgb){0, falling, 255};
+            break;
+        case 4:
+            out = (struct zaf_rgb){rising, 0, 255};
+            break;
+        default:
+            out = (struct zaf_rgb){255, 0, falling};
+            break;
         }
         break;
     }
@@ -982,6 +1020,7 @@ static void zaf_dt_child_to_event_info(const struct zaf_dt_child *c, struct zaf_
         out->flash_ease_out_ms = c->anim.flash.ease_out_ms;
         out->flash_ease_out_fn = c->anim.flash.ease_out_fn;
         break;
+    case ZAF_ANIM_RAINBOW:
     case ZAF_ANIM_BREATHE:
         out->breathe_duration_ms = c->anim.breathe_duration_ms;
         break;

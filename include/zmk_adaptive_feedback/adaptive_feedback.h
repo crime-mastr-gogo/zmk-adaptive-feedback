@@ -14,12 +14,14 @@
     _(SOLID,   "solid",   0) \
     _(BLINK,   "blink",   1) \
     _(BREATHE, "breathe", 2) \
-    _(FLASH,   "flash",   3)
+    _(FLASH,   "flash",   3) \
+    _(RAINBOW, "rainbow", 4)
 
 #define ZAF_ANIM_SOLID   0
 #define ZAF_ANIM_BLINK   1
 #define ZAF_ANIM_BREATHE 2
 #define ZAF_ANIM_FLASH   3
+#define ZAF_ANIM_RAINBOW 4
 
 #define _ZAF_ANIM_CHECK(tok, str, val) \
     _Static_assert(ZAF_ANIM_##tok == (val), \

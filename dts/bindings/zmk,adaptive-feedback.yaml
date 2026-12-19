@@ -113,6 +113,7 @@ child-binding:
         - "blink"
         - "breathe"
         - "flash"
+        - "rainbow"
 
     blink-on-ms:
       type: int
@@ -191,3 +192,8 @@ child-binding:
       description: >
         Duration of a single breathe cycle in milliseconds.
         Only used when animation is "breathe".
+
+    rainbow-duration-ms:
+      type: int
+      default: 3000
+      description: Duration of one complete rainbow cycle in milliseconds.
