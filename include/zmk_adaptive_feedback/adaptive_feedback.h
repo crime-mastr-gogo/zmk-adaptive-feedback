@@ -171,6 +171,25 @@ union zaf_field_value {
     uint16_t breathe_dur_ms;
 };
 
+struct zaf_report_step {
+    struct zaf_rgb color;
+    uint16_t duration_ms;
+};
+
+enum zaf_report_fade {
+    ZAF_REPORT_FADE_NONE,
+    ZAF_REPORT_FADE_IN,
+    ZAF_REPORT_FADE_OUT
+};
+
+/* Returns playback duration, zero if disabled, or a negative error. */
+int zaf_report_sequence(
+    const struct zaf_report_step *steps,
+    uint8_t count,
+    enum zaf_report_fade fade,
+    bool exclusive
+);
+
 int zaf_report_start(struct zaf_rgb color, bool rainbow,
                      const uint16_t *intervals, uint8_t count);
 

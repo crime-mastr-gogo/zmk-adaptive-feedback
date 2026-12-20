@@ -264,11 +264,13 @@ static void zaf_evt_activate(const struct zaf_event_info *ecfg, uint16_t *ticks_
 static struct k_spinlock zaf_report_lock;
 
 static struct {
-    struct zaf_rgb color;
+    struct zaf_report_step steps[ZAF_REPORT_MAX_INTERVALS];
     uint32_t started_ms;
-    uint16_t intervals[ZAF_REPORT_MAX_INTERVALS];
+    uint32_t total_ms;
     uint8_t count;
     bool rainbow;
+    bool exclusive;
+    enum zaf_report_fade fade;
 } zaf_report_state;
 
 static uint8_t zaf_last_reported_profile = UINT8_MAX;
@@ -276,34 +278,50 @@ static uint8_t zaf_last_reported_profile = UINT8_MAX;
 static bool zaf_report_frame(struct zaf_event_info *out) {
     k_spinlock_key_t key = k_spin_lock(&zaf_report_lock);
 
-    uint32_t elapsed =
+    const uint32_t progress =
         k_uptime_get_32() - zaf_report_state.started_ms;
 
+    uint32_t elapsed = progress;
+
     for (uint8_t i = 0; i < zaf_report_state.count; i++) {
-        uint16_t duration = zaf_report_state.intervals[i];
+        const struct zaf_report_step step =
+            zaf_report_state.steps[i];
 
-        if (elapsed < duration) {
-            bool on = (i % 2U) == 0U;
-
+        if (elapsed < step.duration_ms) {
             *out = (struct zaf_event_info){
                 .color_count = 1,
                 .animation = ZAF_ANIM_SOLID,
             };
 
-            if (on) {
-                out->colors[0] = zaf_report_state.color;
+            out->colors[0] = step.color;
 
-                if (zaf_report_state.rainbow) {
-                    out->animation = ZAF_ANIM_RAINBOW;
-                    out->breathe_duration_ms = duration;
+            if (zaf_report_state.rainbow && (i % 2U) == 0U) {
+                out->animation = ZAF_ANIM_RAINBOW;
+                out->breathe_duration_ms = step.duration_ms;
+
+            } else if (
+                zaf_report_state.fade != ZAF_REPORT_FADE_NONE
+            ) {
+                uint32_t scale =
+                    (progress * 255U) /
+                    zaf_report_state.total_ms;
+
+                if (zaf_report_state.fade == ZAF_REPORT_FADE_OUT) {
+                    scale = 255U - scale;
                 }
+
+                out->colors[0] = (struct zaf_rgb){
+                    .r = (uint8_t)((step.color.r * scale) / 255U),
+                    .g = (uint8_t)((step.color.g * scale) / 255U),
+                    .b = (uint8_t)((step.color.b * scale) / 255U),
+                };
             }
 
             k_spin_unlock(&zaf_report_lock, key);
             return true;
         }
 
-        elapsed -= duration;
+        elapsed -= step.duration_ms;
     }
 
     zaf_report_state.count = 0;
@@ -923,24 +941,34 @@ static void zaf_kick_timer(void) {
 }
 
 
-int zaf_report_start(struct zaf_rgb color, bool rainbow,
-                     const uint16_t *intervals, uint8_t count) {
+static int zaf_report_begin(
+    const struct zaf_report_step *steps,
+    uint8_t count,
+    bool rainbow,
+    enum zaf_report_fade fade,
+    bool exclusive
+) {
     if (!zaf_state.initialized) {
         return -EAGAIN;
     }
 
-    if (!intervals || count == 0 ||
-        count > ZAF_REPORT_MAX_INTERVALS) {
+    if (!steps || count == 0 ||
+        count > ZAF_REPORT_MAX_INTERVALS ||
+        (unsigned int)fade > ZAF_REPORT_FADE_OUT) {
         return -EINVAL;
     }
 
+    uint32_t total_ms = 0;
+
     for (uint8_t i = 0; i < count; i++) {
-        if (intervals[i] == 0) {
+        if (steps[i].duration_ms == 0) {
             return -EINVAL;
         }
+
+        total_ms += steps[i].duration_ms;
     }
 
-    if (!zaf_state.on ||
+    if (!rgb_supported || !zaf_state.on ||
         ZRC_GET("argb/brt",
                 CONFIG_ZMK_ADAPTIVE_FEEDBACK_BRIGHTNESS) == 0) {
         return 0;
@@ -948,12 +976,27 @@ int zaf_report_start(struct zaf_rgb color, bool rainbow,
 
     k_spinlock_key_t key = k_spin_lock(&zaf_report_lock);
 
-    zaf_report_state.color = color;
+    const uint32_t now = k_uptime_get_32();
+
+    /* Do not interrupt a protected confirmation sequence. */
+    if (zaf_report_state.count > 0 &&
+        zaf_report_state.exclusive &&
+        now - zaf_report_state.started_ms <
+            zaf_report_state.total_ms) {
+
+        k_spin_unlock(&zaf_report_lock, key);
+
+        return exclusive ? -EBUSY : 0;
+    }
+
+    zaf_report_state.started_ms = now;
+    zaf_report_state.total_ms = total_ms;
     zaf_report_state.rainbow = rainbow;
-    zaf_report_state.started_ms = k_uptime_get_32();
+    zaf_report_state.fade = fade;
+    zaf_report_state.exclusive = exclusive;
 
     for (uint8_t i = 0; i < count; i++) {
-        zaf_report_state.intervals[i] = intervals[i];
+        zaf_report_state.steps[i] = steps[i];
     }
 
     zaf_report_state.count = count;
@@ -962,7 +1005,48 @@ int zaf_report_start(struct zaf_rgb color, bool rainbow,
 
     zaf_kick_timer();
 
-    return 0;
+    return (int)total_ms;
+}
+
+int zaf_report_sequence(
+    const struct zaf_report_step *steps,
+    uint8_t count,
+    enum zaf_report_fade fade,
+    bool exclusive
+) {
+    return zaf_report_begin(
+        steps, count, false, fade, exclusive
+    );
+}
+
+/* Preserve compatibility with existing status reports. */
+int zaf_report_start(
+    struct zaf_rgb color,
+    bool rainbow,
+    const uint16_t *intervals,
+    uint8_t count
+) {
+    if (!intervals || count == 0 ||
+        count > ZAF_REPORT_MAX_INTERVALS) {
+        return -EINVAL;
+    }
+
+    struct zaf_report_step steps[ZAF_REPORT_MAX_INTERVALS];
+
+    for (uint8_t i = 0; i < count; i++) {
+        steps[i].color = (i % 2U) == 0U
+            ? color
+            : (struct zaf_rgb){0, 0, 0};
+
+        steps[i].duration_ms = intervals[i];
+    }
+
+    int ret = zaf_report_begin(
+        steps, count, rainbow,
+        ZAF_REPORT_FADE_NONE, false
+    );
+
+    return ret < 0 ? ret : 0;
 }
 
 int zaf_report_profile(uint8_t index) {
