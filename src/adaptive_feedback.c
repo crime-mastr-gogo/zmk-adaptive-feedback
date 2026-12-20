@@ -258,7 +258,62 @@ static void zaf_copy_feedback_pattern(struct zaf_event_info *dst, const struct z
 static void zaf_copy_colors(struct zaf_event_info *dst, const struct zaf_event_info *src);
 static void zaf_evt_activate(const struct zaf_event_info *ecfg, uint16_t *ticks_out);
 
-static const struct zaf_event_info *zaf_resolve(void) {
+
+#define ZAF_REPORT_MAX_INTERVALS 16
+
+static struct k_spinlock zaf_report_lock;
+
+static struct {
+    struct zaf_rgb color;
+    uint32_t started_ms;
+    uint16_t intervals[ZAF_REPORT_MAX_INTERVALS];
+    uint8_t count;
+    bool rainbow;
+} zaf_report_state;
+
+static uint8_t zaf_last_reported_profile = UINT8_MAX;
+
+static bool zaf_report_frame(struct zaf_event_info *out) {
+    k_spinlock_key_t key = k_spin_lock(&zaf_report_lock);
+
+    uint32_t elapsed =
+        k_uptime_get_32() - zaf_report_state.started_ms;
+
+    for (uint8_t i = 0; i < zaf_report_state.count; i++) {
+        uint16_t duration = zaf_report_state.intervals[i];
+
+        if (elapsed < duration) {
+            bool on = (i % 2U) == 0U;
+
+            *out = (struct zaf_event_info){
+                .color_count = 1,
+                .animation = ZAF_ANIM_SOLID,
+            };
+
+            if (on) {
+                out->colors[0] = zaf_report_state.color;
+
+                if (zaf_report_state.rainbow) {
+                    out->animation = ZAF_ANIM_RAINBOW;
+                    out->breathe_duration_ms = duration;
+                }
+            }
+
+            k_spin_unlock(&zaf_report_lock, key);
+            return true;
+        }
+
+        elapsed -= duration;
+    }
+
+    zaf_report_state.count = 0;
+
+    k_spin_unlock(&zaf_report_lock, key);
+    return false;
+}
+
+static const struct zaf_event_info *zaf_resolve(
+    const struct zaf_event_info *report_cfg) {
     if (zaf_state.override_active) {
         return &zaf_state.override_cfg;
     }
@@ -272,6 +327,10 @@ static const struct zaf_event_info *zaf_resolve(void) {
         if (zaf_state.batt_warn_ticks[i] != 0xFFFF) {
             return zaf_evt_eff_cfg(ZAF_EVTIDX_BATT_WARN, (uint8_t)i);
         }
+    }
+
+    if (report_cfg != NULL) {
+        return report_cfg;
     }
 
     if (zaf_state.usb_event_ticks != 0xFFFF) {
@@ -767,7 +826,11 @@ static void zaf_tick(struct k_work *work) {
         }
     }
 
-    const struct zaf_event_info *cfg = zaf_resolve();
+    struct zaf_event_info report_cfg;
+    const bool report_active = zaf_report_frame(&report_cfg);
+
+    const struct zaf_event_info *cfg =
+        zaf_resolve(report_active ? &report_cfg : NULL);
     bool output_is_static_dark = false;
 
     if (cfg == NULL) {
@@ -822,7 +885,13 @@ static void zaf_tick(struct k_work *work) {
             }
         }
         if (!error_anim_needs_timer && !zaf_state.feedback_active) {
-            k_timer_stop(&zaf_timer);
+            k_spinlock_key_t key = k_spin_lock(&zaf_report_lock);
+
+            if (zaf_report_state.count == 0) {
+                k_timer_stop(&zaf_timer);
+            }
+
+            k_spin_unlock(&zaf_report_lock, key);
         }
     }
 }
@@ -851,6 +920,71 @@ static void zaf_kick_timer(void) {
     }
     const uint32_t tick_ms = (uint32_t)ZRC_GET("argb/tick", CONFIG_ZMK_ADAPTIVE_FEEDBACK_TICK_MS);
     k_timer_start(&zaf_timer, K_NO_WAIT, K_MSEC(tick_ms));
+}
+
+
+int zaf_report_start(struct zaf_rgb color, bool rainbow,
+                     const uint16_t *intervals, uint8_t count) {
+    if (!zaf_state.initialized) {
+        return -EAGAIN;
+    }
+
+    if (!intervals || count == 0 ||
+        count > ZAF_REPORT_MAX_INTERVALS) {
+        return -EINVAL;
+    }
+
+    for (uint8_t i = 0; i < count; i++) {
+        if (intervals[i] == 0) {
+            return -EINVAL;
+        }
+    }
+
+    if (!zaf_state.on ||
+        ZRC_GET("argb/brt",
+                CONFIG_ZMK_ADAPTIVE_FEEDBACK_BRIGHTNESS) == 0) {
+        return 0;
+    }
+
+    k_spinlock_key_t key = k_spin_lock(&zaf_report_lock);
+
+    zaf_report_state.color = color;
+    zaf_report_state.rainbow = rainbow;
+    zaf_report_state.started_ms = k_uptime_get_32();
+
+    for (uint8_t i = 0; i < count; i++) {
+        zaf_report_state.intervals[i] = intervals[i];
+    }
+
+    zaf_report_state.count = count;
+
+    k_spin_unlock(&zaf_report_lock, key);
+
+    zaf_kick_timer();
+
+    return 0;
+}
+
+int zaf_report_profile(uint8_t index) {
+    struct zaf_event_info info;
+    int ret = zaf_event_get(ZAF_EVTIDX_BLE_PROFILE, index, &info);
+
+    if (ret < 0) {
+        return ret;
+    }
+
+    if (info.color_count == 0) {
+        return -EINVAL;
+    }
+
+    const uint16_t duration[] = {1000};
+
+    return zaf_report_start(
+        info.colors[0],
+        info.animation == ZAF_ANIM_RAINBOW,
+        duration,
+        1
+    );
 }
 
 static void zaf_save_work_fn(struct k_work *work) {
@@ -1502,9 +1636,39 @@ static int zaf_event_listener(const zmk_event_t *eh) {
         zaf_state.ble_connected = zmk_ble_active_profile_is_connected();
         zaf_eval_no_endpoint();
         const uint8_t profile_idx = ble->index;
+        const bool changed =
+            profile_idx != zaf_last_reported_profile;
+
+        zaf_last_reported_profile = profile_idx;
+
         if (profile_idx < CONFIG_ADAPTIVE_FEEDBACK_MAX_BT_DEVICES) {
-            zaf_evt_activate(zaf_evt_eff_cfg(ZAF_EVTIDX_BLE_PROFILE, profile_idx),
-                             &zaf_state.ble_event_ticks[profile_idx]);
+            const struct zaf_event_info *cfg =
+                zaf_evt_eff_cfg(ZAF_EVTIDX_BLE_PROFILE, profile_idx);
+
+            if (cfg && cfg->color_count > 0 &&
+                (cfg->animation == ZAF_ANIM_SOLID ||
+                 cfg->animation == ZAF_ANIM_RAINBOW)) {
+
+                if (changed) {
+                    for (int i = 0;
+                         i < CONFIG_ADAPTIVE_FEEDBACK_MAX_BT_DEVICES;
+                         i++) {
+                        zaf_state.ble_event_ticks[i] = 0xFFFF;
+                    }
+
+                    zaf_trigger_feedback(
+                        cfg->feedback_pattern,
+                        cfg->feedback_pattern_len
+                    );
+
+                    zaf_report_profile(profile_idx);
+                }
+            } else {
+                zaf_evt_activate(
+                    cfg,
+                    &zaf_state.ble_event_ticks[profile_idx]
+                );
+            }
         }
         zaf_kick_timer();
         return ZMK_EV_EVENT_BUBBLE;

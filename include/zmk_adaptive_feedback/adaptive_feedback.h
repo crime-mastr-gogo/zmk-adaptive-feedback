@@ -171,6 +171,11 @@ union zaf_field_value {
     uint16_t breathe_dur_ms;
 };
 
+int zaf_report_start(struct zaf_rgb color, bool rainbow,
+                     const uint16_t *intervals, uint8_t count);
+
+int zaf_report_profile(uint8_t index);
+
 int zaf_on(void);
 int zaf_off(void);
 bool zaf_is_on(void);
