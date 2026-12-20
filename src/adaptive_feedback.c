@@ -221,7 +221,13 @@ static struct k_work_delayable zaf_save_evt_work;
 static struct k_work_delayable zaf_save_custom_work;
 
 static bool zaf_prev_extra_gpio_state;
-static uint16_t zaf_feedback_pattern[CONFIG_ZMK_ADAPTIVE_FEEDBACK_FEEDBACK_PATTERN_MAX_LEN];
+static uint16_t zaf_feedback_pattern[
+    MAX(CONFIG_ZMK_ADAPTIVE_FEEDBACK_FEEDBACK_PATTERN_MAX_LEN, 15)
+];
+
+static bool zaf_feedback_user_enabled = true;
+static bool zaf_feedback_exclusive;
+static bool zaf_feedback_layer;
 static uint8_t  zaf_feedback_pattern_len;
 static uint8_t  zaf_feedback_pattern_idx;
 static struct k_work_delayable zaf_feedback_step_work;
@@ -755,6 +761,7 @@ static void zaf_apply_animation(const struct zaf_event_info *cfg) {
 }
 
 static void zaf_feedback_step(void);
+static void zaf_kick_timer(void);
 
 static void zaf_feedback_step_work_fn(struct k_work *work) {
     if (!zaf_state.initialized) {
@@ -774,6 +781,9 @@ static void zaf_feedback_step(void) {
                 gpio_pin_set_dt(zaf_config.feedback_extra_gpio, zaf_prev_extra_gpio_state);
             }
             zaf_state.feedback_active = false;
+            zaf_feedback_exclusive = false;
+            zaf_feedback_layer = false;
+            zaf_kick_timer();
             return;
         }
 
@@ -788,33 +798,105 @@ static void zaf_feedback_step(void) {
     }
 }
 
-static void zaf_trigger_feedback(const uint16_t *pattern, const uint8_t len) {
-    if (!zaf_config.feedback_enabled || zaf_config.feedback_gpio == NULL || len == 0) {
+bool zaf_feedback_protected_active(void) {
+    return zaf_state.feedback_active && zaf_feedback_exclusive;
+}
+
+static void zaf_feedback_stop(void) {
+    if (!zaf_state.feedback_active) {
         return;
     }
+
     k_work_cancel_delayable(&zaf_feedback_step_work);
+
+    zaf_feedback_pattern_idx = zaf_feedback_pattern_len;
+    zaf_feedback_step();
+}
+
+void zaf_feedback_set_enabled(bool enabled) {
+    zaf_feedback_user_enabled = enabled;
+
+    if (!enabled) {
+        zaf_feedback_stop();
+    }
+}
+
+int zaf_feedback_play(
+    const uint16_t *pattern,
+    uint8_t len,
+    bool exclusive
+) {
+    if (!zaf_state.initialized) {
+        return -EAGAIN;
+    }
+
+    if (!zaf_feedback_user_enabled ||
+        !zaf_config.feedback_enabled ||
+        zaf_config.feedback_gpio == NULL ||
+        len == 0) {
+        return 0;
+    }
+
+    if (!pattern || len > ARRAY_SIZE(zaf_feedback_pattern)) {
+        return -EINVAL;
+    }
+
+    if (zaf_feedback_protected_active()) {
+        return exclusive ? -EBUSY : 0;
+    }
+
+    const bool was_active = zaf_state.feedback_active;
+
+    k_work_cancel_delayable(&zaf_feedback_step_work);
+
     if (zaf_state.on && zaf_config.ext_power != NULL) {
         ext_power_enable(zaf_config.ext_power);
     }
-    if (zaf_state.feedback_active && zaf_config.feedback_gpio != NULL) {
+
+    if (was_active) {
         gpio_pin_set_dt(zaf_config.feedback_gpio, 0);
     }
-    const uint8_t copy_len = MIN(len, CONFIG_ZMK_ADAPTIVE_FEEDBACK_FEEDBACK_PATTERN_MAX_LEN);
-    for (uint8_t i = 0; i < copy_len; i++) {
+
+    uint32_t duration = zaf_config.feedback_delay_ms;
+
+    for (uint8_t i = 0; i < len; i++) {
         zaf_feedback_pattern[i] = pattern[i];
+        duration += pattern[i];
     }
-    zaf_feedback_pattern_len = copy_len;
+
+    zaf_feedback_pattern_len = len;
     zaf_feedback_pattern_idx = 0;
     zaf_state.feedback_active = true;
+    zaf_feedback_exclusive = exclusive;
+    zaf_feedback_layer = false;
+
     if (zaf_config.feedback_extra_gpio != NULL) {
-        zaf_prev_extra_gpio_state = gpio_pin_get_dt(zaf_config.feedback_extra_gpio);
+        if (!was_active) {
+            zaf_prev_extra_gpio_state =
+                gpio_pin_get_dt(zaf_config.feedback_extra_gpio);
+        }
+
         gpio_pin_set_dt(zaf_config.feedback_extra_gpio, 1);
     }
+
     if (zaf_config.feedback_delay_ms > 0) {
-        k_work_reschedule(&zaf_feedback_step_work, K_MSEC(zaf_config.feedback_delay_ms));
+        k_work_reschedule(
+            &zaf_feedback_step_work,
+            K_MSEC(zaf_config.feedback_delay_ms)
+        );
     } else {
         zaf_feedback_step();
     }
+
+    return (int)duration;
+}
+
+/* Preserve compatibility with all existing native feedback events. */
+static void zaf_trigger_feedback(
+    const uint16_t *pattern,
+    const uint8_t len
+) {
+    (void)zaf_feedback_play(pattern, len, false);
 }
 
 extern struct k_timer zaf_timer;
@@ -1095,12 +1177,21 @@ int zaf_report_profile(uint8_t index) {
 
     const uint16_t duration[] = {1000};
 
-    return zaf_report_start(
+    ret = zaf_report_start(
         info.colors[0],
         info.animation == ZAF_ANIM_RAINBOW,
         duration,
         1
     );
+
+    if (ret >= 0) {
+        zaf_trigger_feedback(
+            info.feedback_pattern,
+            info.feedback_pattern_len
+        );
+    }
+
+    return ret;
 }
 
 static void zaf_save_work_fn(struct k_work *work) {
@@ -1680,10 +1771,16 @@ static int zaf_event_listener(const zmk_event_t *eh) {
         as_zmk_position_state_changed(eh);
 
     if (position) {
-        if (position->state &&
-            atomic_set(&zaf_layer_blink_start, 0) != 0) {
-            zaf_kick_timer();
+        if (position->state) {
+            if (zaf_feedback_layer) {
+                zaf_feedback_stop();
+            }
+
+            if (atomic_set(&zaf_layer_blink_start, 0) != 0) {
+                zaf_kick_timer();
+            }
         }
+
         return ZMK_EV_EVENT_BUBBLE;
     }
 
@@ -1762,6 +1859,12 @@ static int zaf_event_listener(const zmk_event_t *eh) {
             }
 
             zaf_evt_activate(cfg, NULL);
+
+            if (cfg && cfg->feedback_pattern_len > 0 &&
+                zaf_state.feedback_active &&
+                !zaf_feedback_exclusive) {
+                zaf_feedback_layer = true;
+            }
         } else {
             zaf_tick_reset_blink();
         }
@@ -1793,11 +1896,6 @@ static int zaf_event_listener(const zmk_event_t *eh) {
                          i++) {
                         zaf_state.ble_event_ticks[i] = 0xFFFF;
                     }
-
-                    zaf_trigger_feedback(
-                        cfg->feedback_pattern,
-                        cfg->feedback_pattern_len
-                    );
 
                     zaf_report_profile(profile_idx);
                 }

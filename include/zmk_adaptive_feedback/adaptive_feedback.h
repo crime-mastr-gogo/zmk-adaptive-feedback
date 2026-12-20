@@ -195,6 +195,15 @@ int zaf_report_start(struct zaf_rgb color, bool rainbow,
 
 int zaf_report_profile(uint8_t index);
 
+int zaf_feedback_play(
+    const uint16_t *pattern,
+    uint8_t len,
+    bool exclusive
+);
+
+void zaf_feedback_set_enabled(bool enabled);
+bool zaf_feedback_protected_active(void);
+
 int zaf_on(void);
 int zaf_off(void);
 bool zaf_is_on(void);
