@@ -15,6 +15,8 @@
 #include <zmk/events/battery_state_changed.h>
 #include <zmk/events/usb_conn_state_changed.h>
 #include <zmk/events/layer_state_changed.h>
+#include <zmk/events/position_state_changed.h>
+#include <zephyr/sys/atomic.h>
 #include <zmk/events/ble_active_profile_changed.h>
 
 #if IS_ENABLED(CONFIG_ZMK_STUDIO)
@@ -275,6 +277,8 @@ static struct {
 
 static uint8_t zaf_last_reported_profile = UINT8_MAX;
 
+static atomic_t zaf_layer_blink_start = ATOMIC_INIT(0);
+
 static bool zaf_report_frame(struct zaf_event_info *out) {
     k_spinlock_key_t key = k_spin_lock(&zaf_report_lock);
 
@@ -331,7 +335,7 @@ static bool zaf_report_frame(struct zaf_event_info *out) {
 }
 
 static const struct zaf_event_info *zaf_resolve(
-    const struct zaf_event_info *report_cfg) {
+    struct zaf_event_info *report_cfg, bool report_active) {
     if (zaf_state.override_active) {
         return &zaf_state.override_cfg;
     }
@@ -347,7 +351,7 @@ static const struct zaf_event_info *zaf_resolve(
         }
     }
 
-    if (report_cfg != NULL) {
+    if (report_active) {
         return report_cfg;
     }
 
@@ -387,7 +391,34 @@ static const struct zaf_event_info *zaf_resolve(
     if (layer < ZMK_KEYMAP_LAYERS_LEN) {
         const struct zaf_event_info *lcfg = zaf_evt_eff_cfg(ZAF_EVTIDX_LAYER, layer);
         if (lcfg != NULL && zaf_event_is_persistent(ZAF_EVTIDX_LAYER, layer)) {
-            return lcfg;
+            if (lcfg->animation != ZAF_ANIM_BLINK) {
+                return lcfg;
+            }
+
+            const atomic_val_t start = atomic_get(&zaf_layer_blink_start);
+            const uint32_t cycle_ms =
+                (uint32_t)lcfg->blink_on_ms + lcfg->blink_off_ms;
+
+            if (start != 0 && cycle_ms != 0) {
+                const uint32_t elapsed =
+                    k_uptime_get_32() - ((uint32_t)start - 1U);
+
+                if (elapsed < 3U * cycle_ms) {
+                    *report_cfg = (struct zaf_event_info){
+                        .animation = ZAF_ANIM_SOLID,
+                        .color_count = 1,
+                    };
+
+                    if (lcfg->color_count > 0 &&
+                        elapsed % cycle_ms < lcfg->blink_on_ms) {
+                        report_cfg->colors[0] = lcfg->colors[0];
+                    }
+
+                    return report_cfg;
+                }
+
+                atomic_cas(&zaf_layer_blink_start, start, 0);
+            }
         }
     }
 
@@ -848,7 +879,7 @@ static void zaf_tick(struct k_work *work) {
     const bool report_active = zaf_report_frame(&report_cfg);
 
     const struct zaf_event_info *cfg =
-        zaf_resolve(report_active ? &report_cfg : NULL);
+        zaf_resolve(&report_cfg, report_active);
     bool output_is_static_dark = false;
 
     if (cfg == NULL) {
@@ -905,7 +936,8 @@ static void zaf_tick(struct k_work *work) {
         if (!error_anim_needs_timer && !zaf_state.feedback_active) {
             k_spinlock_key_t key = k_spin_lock(&zaf_report_lock);
 
-            if (zaf_report_state.count == 0) {
+            if (zaf_report_state.count == 0 &&
+                cfg != &report_cfg) {
                 k_timer_stop(&zaf_timer);
             }
 
@@ -1644,6 +1676,17 @@ static int zaf_event_listener(const zmk_event_t *eh) {
         return ZMK_EV_EVENT_BUBBLE;
     }
 
+    const struct zmk_position_state_changed *position =
+        as_zmk_position_state_changed(eh);
+
+    if (position) {
+        if (position->state &&
+            atomic_set(&zaf_layer_blink_start, 0) != 0) {
+            zaf_kick_timer();
+        }
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
     const struct zmk_battery_state_changed *batt = as_zmk_battery_state_changed(eh);
     if (batt) {
         const uint8_t prev = zaf_state.batt_level;
@@ -1706,8 +1749,19 @@ static int zaf_event_listener(const zmk_event_t *eh) {
         zaf_state.active_layer = l;
         zaf_state.anim_step     = 0;
         zaf_state.color_idx    = 0;
+        atomic_set(&zaf_layer_blink_start, 0);
+
         if (layer->state && l < ZMK_KEYMAP_LAYERS_LEN) {
-            zaf_evt_activate(zaf_evt_eff_cfg(ZAF_EVTIDX_LAYER, l), NULL);
+            const struct zaf_event_info *cfg =
+                zaf_evt_eff_cfg(ZAF_EVTIDX_LAYER, l);
+
+            if (cfg && cfg->animation == ZAF_ANIM_BLINK) {
+                const uint32_t start = k_uptime_get_32() + 1U;
+                atomic_set(&zaf_layer_blink_start,
+                    (atomic_val_t)(start ? start : UINT32_MAX));
+            }
+
+            zaf_evt_activate(cfg, NULL);
         } else {
             zaf_tick_reset_blink();
         }
@@ -1783,6 +1837,7 @@ ZMK_SUBSCRIPTION(zaf, zmk_battery_state_changed);
 ZMK_SUBSCRIPTION(zaf, zmk_activity_state_changed);
 ZMK_SUBSCRIPTION(zaf, zmk_usb_conn_state_changed);
 ZMK_SUBSCRIPTION(zaf, zmk_layer_state_changed);
+ZMK_SUBSCRIPTION(zaf, zmk_position_state_changed);
 ZMK_SUBSCRIPTION(zaf, zmk_ble_active_profile_changed);
 #if IS_ENABLED(CONFIG_ZMK_STUDIO)
 ZMK_SUBSCRIPTION(zaf, zmk_studio_core_lock_state_changed);
