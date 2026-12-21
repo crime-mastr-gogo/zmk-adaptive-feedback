@@ -84,7 +84,6 @@ struct __attribute__((__packed__)) zaf_runtime_state {
     struct zaf_evt_state evts;
     uint8_t active_layer;
     uint8_t batt_level;
-    uint8_t prev_batt_level;
     uint16_t batt_warn_ticks[CONFIG_ZMK_ADAPTIVE_FEEDBACK_BATT_LEVEL_COUNT];
     uint16_t batt_crit_ticks[CONFIG_ZMK_ADAPTIVE_FEEDBACK_BATT_LEVEL_COUNT];
     uint16_t usb_event_ticks;
@@ -309,8 +308,7 @@ static void zaf_flush_pixels(void) {
 }
 
 static void zaf_clear_pixels(void) {
-    const struct zaf_rgb off = {0, 0, 0};
-    zaf_fill(off);
+    memset(zaf_pixels, 0, sizeof(zaf_pixels));
     if (!zaf_state.feedback_active && zaf_config.ext_power != NULL) {
         ext_power_disable(zaf_config.ext_power);
     }
@@ -440,17 +438,16 @@ static const struct zaf_event_info *zaf_resolve(
 
     STRUCT_SECTION_FOREACH(zaf_custom_event, cevt) {
         if (cevt->pending && cevt->info.color_count > 0) {
-            static struct zaf_event_info zaf_custom_resolve_buf;
             const struct zaf_event_info *ci = &cevt->info;
-            zaf_custom_resolve_buf = (struct zaf_event_info){
+            *report_cfg = (struct zaf_event_info){
                 .color_count          = MIN(ci->color_count, CONFIG_ZMK_ADAPTIVE_FEEDBACK_MAX_COLORS),
                 .animation            = ci->animation,
                 .feedback_pattern_len = ci->feedback_pattern_len,
             };
-            zaf_copy_animation_fields(&zaf_custom_resolve_buf, ci);
-            zaf_copy_colors(&zaf_custom_resolve_buf, ci);
-            zaf_copy_feedback_pattern(&zaf_custom_resolve_buf, ci);
-            return &zaf_custom_resolve_buf;
+            zaf_copy_animation_fields(report_cfg, ci);
+            zaf_copy_colors(report_cfg, ci);
+            zaf_copy_feedback_pattern(report_cfg, ci);
+            return report_cfg;
         }
     }
 
@@ -727,7 +724,8 @@ static void zaf_render_section(const struct zaf_event_info *cfg,
                                const uint16_t start, const uint16_t end,
                                const bool is_main_path) {
     if (cfg->color_count == 0) {
-        if (is_main_path) zaf_clear_pixels();
+        if (is_main_path)
+            memset(zaf_pixels, 0, sizeof(zaf_pixels));
         return;
     }
 
@@ -824,7 +822,8 @@ static void zaf_render_section(const struct zaf_event_info *cfg,
         }
         const uint8_t scale = zaf_compute_flash_scale(ei_ticks, ei_fn, eo_ticks, eo_fn);
         if (scale == 0) {
-            if (is_main_path) zaf_clear_pixels();
+            if (is_main_path)
+            memset(zaf_pixels, 0, sizeof(zaf_pixels));
             return;
         }
         out = (struct zaf_rgb){
@@ -1903,7 +1902,6 @@ static int zaf_event_listener(const zmk_event_t *eh) {
     if (batt) {
         const uint8_t prev = zaf_state.batt_level;
         const uint8_t cur  = batt->state_of_charge;
-        zaf_state.prev_batt_level = prev;
         zaf_state.batt_level      = cur;
 
         const uint8_t warn_thresh[CONFIG_ZMK_ADAPTIVE_FEEDBACK_BATT_LEVEL_COUNT] = {
@@ -1917,15 +1915,20 @@ static int zaf_event_listener(const zmk_event_t *eh) {
             (uint8_t)ZRC_GET("argb/bc3", CONFIG_ZMK_ADAPTIVE_FEEDBACK_BATT_CRIT_THRESH_3),
         };
 
+        bool warning_started = false;
         for (int i = 0; i < CONFIG_ZMK_ADAPTIVE_FEEDBACK_BATT_LEVEL_COUNT; i++) {
             if (prev > warn_thresh[i] && cur <= warn_thresh[i]) {
+                warning_started = true;
                 zaf_evt_activate(zaf_evt_eff_cfg(ZAF_EVTIDX_BATT_WARN, (uint8_t)i), &zaf_state.batt_warn_ticks[i]);
             }
             if (prev > crit_thresh[i] && cur <= crit_thresh[i]) {
+                warning_started = true;
                 zaf_evt_activate(zaf_evt_eff_cfg(ZAF_EVTIDX_BATT_CRIT, (uint8_t)i), &zaf_state.batt_crit_ticks[i]);
             }
         }
-        zaf_kick_timer();
+        if (warning_started) {
+            zaf_kick_timer();
+        }
         return ZMK_EV_EVENT_BUBBLE;
     }
 
