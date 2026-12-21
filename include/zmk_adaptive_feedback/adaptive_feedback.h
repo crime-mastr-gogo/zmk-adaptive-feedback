@@ -195,6 +195,8 @@ int zaf_report_start(struct zaf_rgb color, bool rainbow,
 
 int zaf_report_profile(uint8_t index);
 
+void zaf_drag_lock_warning(bool pulse);
+
 int zaf_feedback_play(
     const uint16_t *pattern,
     uint8_t len,

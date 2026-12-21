@@ -285,6 +285,8 @@ static uint8_t zaf_last_reported_profile = UINT8_MAX;
 
 static atomic_t zaf_layer_blink_start = ATOMIC_INIT(0);
 
+static atomic_t zaf_drag_warning_start = ATOMIC_INIT(0);
+
 static bool zaf_report_frame(struct zaf_event_info *out) {
     k_spinlock_key_t key = k_spin_lock(&zaf_report_lock);
 
@@ -397,6 +399,34 @@ static const struct zaf_event_info *zaf_resolve(
     if (layer < ZMK_KEYMAP_LAYERS_LEN) {
         const struct zaf_event_info *lcfg = zaf_evt_eff_cfg(ZAF_EVTIDX_LAYER, layer);
         if (lcfg != NULL && zaf_event_is_persistent(ZAF_EVTIDX_LAYER, layer)) {
+            if (layer == 0) {
+                const atomic_val_t start =
+                    atomic_get(&zaf_drag_warning_start);
+
+                if (start != 0) {
+                    const uint32_t elapsed =
+                        k_uptime_get_32() -
+                        ((uint32_t)start - 1U);
+
+                    if (elapsed < 100U) {
+                        *report_cfg = (struct zaf_event_info){
+                            .animation = ZAF_ANIM_SOLID,
+                            .color_count = 1,
+                        };
+
+                        report_cfg->colors[0] =
+                            (struct zaf_rgb){255, 153, 0};
+
+                        return report_cfg;
+                    }
+
+                    atomic_cas(
+                        &zaf_drag_warning_start,
+                        start, 0
+                    );
+                }
+            }
+
             if (lcfg->animation != ZAF_ANIM_BLINK) {
                 return lcfg;
             }
@@ -1054,6 +1084,31 @@ static void zaf_kick_timer(void) {
     k_timer_start(&zaf_timer, K_NO_WAIT, K_MSEC(tick_ms));
 }
 
+
+void zaf_drag_lock_warning(bool pulse) {
+    if (!pulse) {
+        if (atomic_clear(&zaf_drag_warning_start) != 0) {
+            zaf_kick_timer();
+        }
+        return;
+    }
+
+    if (!zaf_state.initialized ||
+        !zaf_state.on ||
+        !rgb_supported ||
+        zaf_state.active_layer != 0 ||
+        ZRC_GET("argb/brt",
+                CONFIG_ZMK_ADAPTIVE_FEEDBACK_BRIGHTNESS) == 0) {
+        return;
+    }
+
+    atomic_set(
+        &zaf_drag_warning_start,
+        (atomic_val_t)(k_uptime_get_32() + 1U)
+    );
+
+    zaf_kick_timer();
+}
 
 static int zaf_report_begin(
     const struct zaf_report_step *steps,
