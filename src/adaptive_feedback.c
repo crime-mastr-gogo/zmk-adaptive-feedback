@@ -1,3 +1,4 @@
+#include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/init.h>
 #include <zephyr/kernel.h>
@@ -216,6 +217,11 @@ static struct zaf_device_config zaf_config;
 static struct zaf_runtime_state zaf_state;
 static struct led_rgb zaf_pixels[DT_INST_PROP(0, chain_length)];
 
+static struct led_rgb zaf_last_pixels[DT_INST_PROP(0, chain_length)];
+static bool zaf_last_frame_valid;
+static uint32_t zaf_last_frame_ms;
+static int zaf_last_frame_power;
+
 static struct k_work_delayable zaf_save_work;
 static struct k_work_delayable zaf_save_evt_work;
 static struct k_work_delayable zaf_save_custom_work;
@@ -247,6 +253,59 @@ static void zaf_fill(const struct zaf_rgb color) {
     for (int i = 0; i < zaf_config.chain_length; i++) {
         zaf_pixels[i] = c;
     }
+}
+
+#define ZAF_STATIC_REFRESH_MS 50U
+
+static void zaf_flush_pixels(void) {
+    const uint32_t now = k_uptime_get_32();
+
+    const int power = zaf_config.ext_power != NULL
+        ? ext_power_get(zaf_config.ext_power)
+        : 1;
+
+    /*
+     * Preserve immediate updates for:
+     * - changed colours and brightness;
+     * - changes in external power state;
+     * - active vibration feedback;
+     * - previous transfer failures.
+     *
+     * Periodically refresh identical frames as a safeguard.
+     */
+    if (zaf_last_frame_valid &&
+        !zaf_state.feedback_active &&
+        power >= 0 &&
+        power == zaf_last_frame_power &&
+        now - zaf_last_frame_ms < ZAF_STATIC_REFRESH_MS &&
+        memcmp(
+            zaf_last_pixels,
+            zaf_pixels,
+            sizeof(zaf_pixels)
+        ) == 0) {
+
+        return;
+    }
+
+    /*
+     * Copy before transmission because LED drivers may use
+     * the supplied RGB buffer as temporary storage.
+     */
+    memcpy(
+        zaf_last_pixels,
+        zaf_pixels,
+        sizeof(zaf_pixels)
+    );
+
+    int ret = led_strip_update_rgb(
+        zaf_config.led_strip,
+        zaf_pixels,
+        zaf_config.chain_length
+    );
+
+    zaf_last_frame_valid = ret == 0;
+    zaf_last_frame_power = power;
+    zaf_last_frame_ms = now;
 }
 
 static void zaf_clear_pixels(void) {
@@ -1032,7 +1091,7 @@ static void zaf_tick(struct k_work *work) {
     }
 
     if (rgb_supported) {
-        led_strip_update_rgb(zaf_config.led_strip, zaf_pixels, zaf_config.chain_length);
+        zaf_flush_pixels();
     }
 
     if (output_is_static_dark) {
@@ -1072,6 +1131,7 @@ K_TIMER_DEFINE(zaf_timer, zaf_timer_handler, NULL);
 static void zaf_off_work_fn(struct k_work *work) {
     zaf_clear_pixels();
     led_strip_update_rgb(zaf_config.led_strip, zaf_pixels, zaf_config.chain_length);
+    zaf_last_frame_valid = false;
 }
 
 K_WORK_DEFINE(zaf_off_work, zaf_off_work_fn);
